@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# gh-dependabot — send a dependabot command to open Dependabot PRs
+# Install:  gh extension install .   (from the repo root)
+#           or drop this file on your $PATH as `gh-dependabot`
+# Usage:    gh dependabot list [--repo OWNER/REPO]
+#           gh dependabot <command> <pr> [--repo OWNER/REPO] [--dry-run]
+
+set -euo pipefail
+
+# ── defaults ──────────────────────────────────────────────────────────────────
+REPO=""
+DRY_RUN=false
+COMMAND=""
+PR=""
+
+# ── arg parsing ───────────────────────────────────────────────────────────────
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --repo)    REPO="$2"; shift 2 ;;
+    --dry-run) DRY_RUN=true; shift ;;
+    -h|--help)
+      echo "Usage: gh dependabot list [--repo OWNER/REPO]"
+      echo "       gh dependabot <command> <pr> [--repo OWNER/REPO] [--dry-run]"
+      echo ""
+      echo "Commands:"
+      echo "  list                List all open Dependabot PRs"
+      echo ""
+      echo "Arguments:"
+      echo "  command             Dependabot command to post (e.g. rebase, recreate, merge)"
+      echo "  pr                  PR number to target, or 'all' for all open Dependabot PRs"
+      echo ""
+      echo "Options:"
+      echo "  --repo OWNER/REPO   Target a specific repo (default: current directory's repo)"
+      echo "  --dry-run           List PRs that would be acted on, but do nothing"
+      exit 0 ;;
+    -*) echo "Unknown option: $1" >&2; exit 1 ;;
+    *)
+      if [[ -z "$COMMAND" ]]; then
+        COMMAND="$1"; shift
+      elif [[ -z "$PR" ]]; then
+        PR="$1"; shift
+      else
+        echo "Unexpected argument: $1" >&2; exit 1
+      fi ;;
+  esac
+done
+
+if [[ -z "$COMMAND" ]]; then
+  COMMAND="list"
+fi
+
+if [[ "$COMMAND" != "list" ]] && [[ -z "$PR" ]]; then
+  echo "Error: <pr> argument is required (a PR number or 'all')." >&2
+  echo "Usage: gh dependabot <command> <pr> [--repo OWNER/REPO] [--dry-run]" >&2
+  exit 1
+fi
+
+# ── resolve repo ──────────────────────────────────────────────────────────────
+if [[ -z "$REPO" ]]; then
+  REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)
+  if [[ -z "$REPO" ]]; then
+    echo "❌  Could not detect repo. Run inside a git repo or pass --repo OWNER/REPO." >&2
+    exit 1
+  fi
+fi
+
+# ── list command ──────────────────────────────────────────────────────────────
+if [[ "$COMMAND" == "list" ]]; then
+  PRS=$(gh pr list \
+    --repo "$REPO" \
+    --author "app/dependabot" \
+    --state open \
+    --json number,title \
+    --limit 200)
+
+  COUNT=$(echo "$PRS" | jq 'length')
+
+  if [[ "$COUNT" -eq 0 ]]; then
+    echo "✅  No open Dependabot PRs found in ${REPO}."
+    exit 0
+  fi
+
+  echo "Open Dependabot PRs in ${REPO} (${COUNT}):"
+  echo ""
+  echo "$PRS" | jq -r '.[] | "  #\(.number)  \(.title)"'
+  exit 0
+fi
+
+# ── resolve PR list ───────────────────────────────────────────────────────────
+if [[ "$PR" == "all" ]]; then
+  PRS=$(gh pr list \
+    --repo "$REPO" \
+    --author "app/dependabot" \
+    --state open \
+    --json number,title \
+    --limit 200)
+
+  COUNT=$(echo "$PRS" | jq 'length')
+
+  if [[ "$COUNT" -eq 0 ]]; then
+    echo "✅  No open Dependabot PRs found."
+    exit 0
+  fi
+else
+  if ! [[ "$PR" =~ ^[0-9]+$ ]]; then
+    echo "Error: <pr> must be a PR number or 'all'." >&2
+    exit 1
+  fi
+
+  PR_DATA=$(gh pr view "$PR" --repo "$REPO" --json number,title,author 2>/dev/null || true)
+  if [[ -z "$PR_DATA" ]]; then
+    echo "❌  PR #${PR} not found in ${REPO}." >&2
+    exit 1
+  fi
+
+  PRS="[$PR_DATA]"
+  COUNT=1
+fi
+
+# ── print all PRs with pending status ─────────────────────────────────────────
+while IFS= read -r row; do
+  NUMBER=$(echo "$row" | jq -r '.number')
+  TITLE=$(echo "$row"  | jq -r '.title')
+  printf "⏳  #%-5s  %s\n" "$NUMBER" "$TITLE"
+done < <(echo "$PRS" | jq -c '.[]')
+
+if $DRY_RUN; then
+  echo ""
+  echo "🛑  --dry-run set. Nothing was done."
+  exit 0
+fi
+
+# move cursor back up to the first PR line
+printf "\033[%sA\r" "$COUNT"
+
+# ── loop and send command ──────────────────────────────────────────────────────
+SUCCESS=0
+FAIL=0
+
+while IFS= read -r row; do
+  NUMBER=$(echo "$row" | jq -r '.number')
+  TITLE=$(echo "$row"  | jq -r '.title')
+
+  if gh pr comment "$NUMBER" \
+       --repo "$REPO" \
+       --body "@dependabot ${COMMAND}" \
+       >/dev/null 2>&1; then
+    printf "✅  #%-5s  %s\n" "$NUMBER" "$TITLE"
+    (( SUCCESS++ )) || true
+  else
+    printf "❌  #%-5s  %s\n" "$NUMBER" "$TITLE"
+    (( FAIL++ )) || true
+  fi
+
+done < <(echo "$PRS" | jq -c '.[]')
+
+# ── summary ───────────────────────────────────────────────────────────────────
+echo ""
+echo "──────────────────────────────────────"
+echo "Done.  ✅ ${SUCCESS} succeeded   ❌ ${FAIL} failed"
